@@ -54,11 +54,11 @@ The system supports:
 - Wikipedia research
 - Tavily web research
 - arXiv research papers
-- Local file research with semantic RAG (ChromaDB vector store, Gemini embeddings, chunking, and similarity thresholding)
-- Dynamic auto-sync between disk documents and vector collection
+- Local file research with semantic RAG (ChromaDB vector store, Gemini embeddings, chunking, and cosine distance thresholding)
+- Incremental disk-to-vector-store synchronization with rate-limited batching and atomic embedding writes
 - User-controlled source selection
 - Streamlit web interface with interactive research workflow
-- Document upload, preview modal, and library management
+- Document upload (with empty-text validation and failure rollback), preview modal, and library management
 - Markdown and plain-text research export and download
 
 ## Tech Stack
@@ -159,13 +159,14 @@ uv run streamlit run app.py
 The next stages are ordered based on what will be built next, with each stage building on the previous one.
 
 1. **File-based RAG (Completed)**
-   - Added semantic retrieval for local documents using chunking (`RecursiveCharacterTextSplitter`), Gemini embeddings (`models/gemini-embedding-001`), and ChromaDB persistent vector store.
-   - Dynamic document synchronization between disk documents and Chroma collection.
-   - Distance thresholding to cleanly reject irrelevant queries without hallucinating.
+   - Added semantic retrieval for local documents using `RecursiveCharacterTextSplitter` (1,000-character chunks, 150-character overlap), Gemini embeddings (`models/gemini-embedding-001`), and a ChromaDB persistent vector store.
+   - Incremental document synchronization between disk documents and the Chroma collection (adding/deleting only changed files).
+   - Rate-limited batch embedding (`RateLimitedEmbeddings` with 429 retry handling) and atomic in-memory batching so partial chunks are never written to ChromaDB on failure.
+   - Cosine distance thresholding (`<= 0.85`) to cleanly reject irrelevant queries without hallucinating.
 
 2. **File Upload (Completed)**
-   - Integrated Streamlit document uploader with automatic vector indexing.
-   - Immediate background ChromaDB synchronization and chunking on file upload and deletion.
+   - Integrated Streamlit document uploader with automatic incremental vector indexing on file upload and deletion.
+   - Extractable-text validation on upload with graceful rate-limit error reporting and file cleanup if indexing fails.
    - Clean document library management with preview and deletion modals.
 
 3. **Advanced Research Planning**
