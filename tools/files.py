@@ -8,6 +8,7 @@ from langchain_core.tools import tool
 load_dotenv()
 
 from langchain_core.documents import Document
+from langchain_core.embeddings import Embeddings
 from langchain_text_splitters import RecursiveCharacterTextSplitter
 from langchain_chroma import Chroma
 from langchain_google_genai import GoogleGenerativeAIEmbeddings
@@ -136,56 +137,65 @@ def _extract_retry_delay(error_msg: str, default: float = RATE_LIMIT_WINDOW_SECO
     return default
 
 
-def _add_documents_rate_limited(vector_store: Chroma, docs: list[Document], source_name: str) -> None:
-    """Embed and insert chunks in batches, respecting Gemini's per-minute request quota."""
-    global _window_start_time, _chunks_in_window
+class RateLimitedEmbeddings(Embeddings):
+    """Wraps an Embeddings client so all batches embed in memory before Chroma writes."""
 
-    if not docs:
-        return
+    def __init__(self, base_embeddings: Embeddings) -> None:
+        self._base = base_embeddings
 
-    batches = [docs[i : i + EMBED_BATCH_SIZE] for i in range(0, len(docs), EMBED_BATCH_SIZE)]
+    def _wait_for_quota(self, item_count: int) -> None:
+        global _window_start_time, _chunks_in_window
+        now = time.monotonic()
+        if _window_start_time == 0.0 or (now - _window_start_time) >= RATE_LIMIT_WINDOW_SECONDS:
+            _window_start_time = now
+            _chunks_in_window = 0
+        elif _chunks_in_window > 0 and (_chunks_in_window + item_count) > EMBED_BATCH_SIZE:
+            wait_seconds = RATE_LIMIT_WINDOW_SECONDS - (now - _window_start_time)
+            if wait_seconds > 0:
+                print(f"Waiting {wait_seconds:.1f}s to stay within embedding rate limits...")
+                time.sleep(wait_seconds)
+            _window_start_time = time.monotonic()
+            _chunks_in_window = 0
 
-    try:
-        for idx, batch in enumerate(batches):
-            now = time.monotonic()
-            if _window_start_time == 0.0 or (now - _window_start_time) >= RATE_LIMIT_WINDOW_SECONDS:
-                _window_start_time = now
-                _chunks_in_window = 0
-            elif _chunks_in_window > 0 and (_chunks_in_window + len(batch)) > EMBED_BATCH_SIZE:
-                wait_seconds = RATE_LIMIT_WINDOW_SECONDS - (now - _window_start_time)
-                if wait_seconds > 0:
-                    print(
-                        f"Waiting {wait_seconds:.1f}s before batch {idx + 1}/{len(batches)} "
-                        f"for '{source_name}' to stay within embedding rate limits..."
-                    )
-                    time.sleep(wait_seconds)
+    def _call_with_retry(self, fn, item_count: int):
+        global _window_start_time, _chunks_in_window
+        self._wait_for_quota(item_count)
+        for attempt in range(4):
+            try:
+                result = fn()
+                _chunks_in_window += item_count
+                return result
+            except Exception as exc:
+                err_str = str(exc)
+                is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
+                if not is_rate_limit or attempt == 3:
+                    raise
+                delay = _extract_retry_delay(err_str)
+                print(f"Embedding rate limit hit. Retrying in {delay:.1f}s...")
+                time.sleep(delay)
                 _window_start_time = time.monotonic()
                 _chunks_in_window = 0
 
-            for attempt in range(4):
-                try:
-                    vector_store.add_documents(batch)
-                    _chunks_in_window += len(batch)
-                    break
-                except Exception as exc:
-                    err_str = str(exc)
-                    is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
-                    if not is_rate_limit or attempt == 3:
-                        raise
-                    delay = _extract_retry_delay(err_str)
-                    print(f"Embedding rate limit hit for '{source_name}'. Retrying in {delay:.1f}s...")
-                    time.sleep(delay)
-                    _window_start_time = time.monotonic()
-                    _chunks_in_window = 0
-    except Exception:
-        # Avoid leaving partially indexed chunks if embedding fails mid-file
-        vector_store.delete(where={"source": source_name})
-        raise
+    def embed_documents(self, texts: list[str]) -> list[list[float]]:
+        all_vectors: list[list[float]] = []
+        for i in range(0, len(texts), EMBED_BATCH_SIZE):
+            batch = texts[i : i + EMBED_BATCH_SIZE]
+            vectors = self._call_with_retry(
+                lambda b=batch: self._base.embed_documents(b),
+                len(batch),
+            )
+            all_vectors.extend(vectors)
+        return all_vectors
+
+    def embed_query(self, text: str) -> list[float]:
+        return self._call_with_retry(lambda: self._base.embed_query(text), 1)
 
 
 def get_vector_store(force_sync: bool = False):
     CHROMA_DIR = Path("data/chroma")
-    embeddings = GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+    embeddings = RateLimitedEmbeddings(
+        GoogleGenerativeAIEmbeddings(model="models/gemini-embedding-001")
+    )
 
     vector_store = Chroma(
         collection_name="research_documents",
@@ -224,7 +234,8 @@ def get_vector_store(force_sync: bool = False):
     for filename in files_to_add:
         file_docs = chunk_file(DOCUMENTS_DIR / filename, splitter=splitter)
         if file_docs:
-            _add_documents_rate_limited(vector_store, file_docs, filename)
+            # All embedding batches complete in memory before Chroma writes atomically
+            vector_store.add_documents(file_docs)
 
     return vector_store
 
