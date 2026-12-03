@@ -84,6 +84,9 @@ personal-research-agent/
 │   ├── model.py
 │   └── researcher.py
 │
+├── docs/
+│   └── rag-architecture.md
+│
 ├── graphs/
 │   ├── main_graph.py
 │   └── research_graph.py
@@ -163,6 +166,7 @@ The next stages are ordered based on what will be built next, with each stage bu
    - Incremental document synchronization between disk documents and the Chroma collection (adding/deleting only changed files).
    - Rate-limited batch embedding (`RateLimitedEmbeddings` with 429 retry handling) and atomic in-memory batching so partial chunks are never written to ChromaDB on failure.
    - Cosine distance thresholding (`<= 0.85`) to cleanly reject irrelevant queries without hallucinating.
+   - See [RAG Architecture & Design Decisions](docs/rag-architecture.md) for pipeline and design details.
 
 2. **File Upload (Completed)**
    - Integrated Streamlit document uploader with automatic incremental vector indexing on file upload and deletion.
