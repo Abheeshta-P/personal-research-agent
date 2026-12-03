@@ -69,11 +69,11 @@ def confirm_delete(filename: str):
         if st.button("Delete", type="primary", use_container_width=True):
             try:
                 (Path("data/documents") / filename).unlink()
-                get_vector_store(force_sync=True)
+                get_vector_store()
                 st.toast(f"Deleted {filename}.")
                 st.rerun()
-            except OSError:
-                st.error(f"Could not delete {filename}.")
+            except Exception as e:
+                st.error(f"Could not delete {filename}: {e}")
 
 # --- Page Configuration ---
 
@@ -121,7 +121,7 @@ with st.sidebar:
         if len(uploaded_files) > MAX_FILES_PER_BATCH:
             st.toast(f"Please upload a maximum of {MAX_FILES_PER_BATCH} files at a time.")
         else:
-            added = 0
+            saved_paths = []
             for uploaded_file in uploaded_files:
                 destination = documents_dir / Path(uploaded_file.name).name
                 try:
@@ -129,16 +129,31 @@ with st.sidebar:
                         st.toast(f"'{uploaded_file.name}' already exists.")
                     else:
                         destination.write_bytes(uploaded_file.getvalue())
-                        added += 1
+                        if not read_file(destination).strip():
+                            destination.unlink(missing_ok=True)
+                            st.toast(f"'{uploaded_file.name}' contains no extractable text.")
+                        else:
+                            saved_paths.append(destination)
                 except OSError:
                     st.toast(f"Could not save {uploaded_file.name}.")
 
-            if added > 0:
-                with st.spinner(f"Indexing {added} document(s)..."):
-                    get_vector_store(force_sync=True)
-                st.toast(f"Uploaded and indexed {added} new document(s).")
-                st.session_state.uploader_key += 1
-                st.rerun()
+            if saved_paths:
+                try:
+                    with st.spinner(
+                        f"Indexing {len(saved_paths)} document(s)... Large files may take 1-2 minutes due to API rate limits."
+                    ):
+                        get_vector_store()
+                    st.toast(f"Uploaded and indexed {len(saved_paths)} new document(s).")
+                    st.session_state.uploader_key += 1
+                    st.rerun()
+                except Exception as e:
+                    for path in saved_paths:
+                        path.unlink(missing_ok=True)
+                    err_text = str(e)
+                    if "429" in err_text or "RESOURCE_EXHAUSTED" in err_text:
+                        st.error("Gemini embedding rate limit or quota exceeded. Please wait a minute and try again.")
+                    else:
+                        st.error(f"Could not index uploaded document(s): {e}")
 
     # 2. Document Library with scroll container, search filter, and safety cap
     all_files = sorted(

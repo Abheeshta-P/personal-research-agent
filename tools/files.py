@@ -1,3 +1,5 @@
+import re
+import time
 from pathlib import Path
 from dotenv import load_dotenv
 from langchain_core.tools import tool
@@ -15,6 +17,12 @@ from docx import Document as DocxDocument
 
 # Directory containing local research documents
 DOCUMENTS_DIR = Path("data/documents")
+SUPPORTED_EXTENSIONS = {".txt", ".md", ".pdf", ".docx"}
+EMBED_BATCH_SIZE = 90
+RATE_LIMIT_WINDOW_SECONDS = 62.0
+
+_window_start_time: float = 0.0
+_chunks_in_window: int = 0
 
 # Extract text content from PDF files using pypdf
 def read_pdf(file_path: Path) -> str:
@@ -82,31 +90,97 @@ def search_files(topic: str) -> str:
 
     return "\n\n".join(formatted_results)
 
+def _get_splitter() -> RecursiveCharacterTextSplitter:
+    """Create the text splitter used for chunking local documents."""
+    return RecursiveCharacterTextSplitter(
+        chunk_size=1000,
+        chunk_overlap=150,
+        separators=["\n\n", "\n", ". ", " ", ""],
+    )
+
+
+def chunk_file(file_path: Path, splitter: RecursiveCharacterTextSplitter | None = None) -> list[Document]:
+    """Read and split a single supported document into chunked Documents."""
+    if not file_path.is_file() or file_path.suffix.lower() not in SUPPORTED_EXTENSIONS:
+        return []
+
+    text = read_file(file_path)
+    if not text.strip():
+        return []
+
+    active_splitter = splitter or _get_splitter()
+    return [
+        Document(page_content=chunk, metadata={"source": file_path.name})
+        for chunk in active_splitter.split_text(text)
+    ]
+
+
 def load_and_chunk_documents() -> list[Document]:
     if not DOCUMENTS_DIR.exists():
         return []
 
-    splitter = RecursiveCharacterTextSplitter(
-        chunk_size=600,
-        chunk_overlap=100,
-        separators=["\n\n", "\n", ". ", " ", ""],
-    )
-
+    splitter = _get_splitter()
     all_docs = []
 
-    for file in DOCUMENTS_DIR.iterdir():
-        if not file.is_file():
-            continue
-
-        text = read_file(file)
-        if not text.strip():
-            continue
-
-        chunks = splitter.split_text(text)
-        for chunk in chunks:
-            all_docs.append(Document(page_content=chunk, metadata={"source":file.name}))
+    for file in sorted(DOCUMENTS_DIR.iterdir()):
+        all_docs.extend(chunk_file(file, splitter=splitter))
 
     return all_docs
+
+
+def _extract_retry_delay(error_msg: str, default: float = RATE_LIMIT_WINDOW_SECONDS) -> float:
+    """Parse retry delay seconds from a Gemini 429 error message if present."""
+    match = re.search(r"retry in (\d+(?:\.\d+)?)s", error_msg, re.IGNORECASE)
+    if match:
+        return float(match.group(1)) + 2.0
+    return default
+
+
+def _add_documents_rate_limited(vector_store: Chroma, docs: list[Document], source_name: str) -> None:
+    """Embed and insert chunks in batches, respecting Gemini's per-minute request quota."""
+    global _window_start_time, _chunks_in_window
+
+    if not docs:
+        return
+
+    batches = [docs[i : i + EMBED_BATCH_SIZE] for i in range(0, len(docs), EMBED_BATCH_SIZE)]
+
+    try:
+        for idx, batch in enumerate(batches):
+            now = time.monotonic()
+            if _window_start_time == 0.0 or (now - _window_start_time) >= RATE_LIMIT_WINDOW_SECONDS:
+                _window_start_time = now
+                _chunks_in_window = 0
+            elif _chunks_in_window > 0 and (_chunks_in_window + len(batch)) > EMBED_BATCH_SIZE:
+                wait_seconds = RATE_LIMIT_WINDOW_SECONDS - (now - _window_start_time)
+                if wait_seconds > 0:
+                    print(
+                        f"Waiting {wait_seconds:.1f}s before batch {idx + 1}/{len(batches)} "
+                        f"for '{source_name}' to stay within embedding rate limits..."
+                    )
+                    time.sleep(wait_seconds)
+                _window_start_time = time.monotonic()
+                _chunks_in_window = 0
+
+            for attempt in range(4):
+                try:
+                    vector_store.add_documents(batch)
+                    _chunks_in_window += len(batch)
+                    break
+                except Exception as exc:
+                    err_str = str(exc)
+                    is_rate_limit = "429" in err_str or "RESOURCE_EXHAUSTED" in err_str
+                    if not is_rate_limit or attempt == 3:
+                        raise
+                    delay = _extract_retry_delay(err_str)
+                    print(f"Embedding rate limit hit for '{source_name}'. Retrying in {delay:.1f}s...")
+                    time.sleep(delay)
+                    _window_start_time = time.monotonic()
+                    _chunks_in_window = 0
+    except Exception:
+        # Avoid leaving partially indexed chunks if embedding fails mid-file
+        vector_store.delete(where={"source": source_name})
+        raise
 
 
 def get_vector_store(force_sync: bool = False):
@@ -119,17 +193,38 @@ def get_vector_store(force_sync: bool = False):
         persist_directory=str(CHROMA_DIR),
     )
 
-    current_files = set(f.name for f in DOCUMENTS_DIR.iterdir() if f.is_file()) if DOCUMENTS_DIR.exists() else set()
-    data = vector_store.get()
-    indexed_files = set(m["source"] for m in data["metadatas"]) if data["metadatas"] else set()
+    current_files = (
+        {
+            f.name
+            for f in DOCUMENTS_DIR.iterdir()
+            if f.is_file() and f.suffix.lower() in SUPPORTED_EXTENSIONS
+        }
+        if DOCUMENTS_DIR.exists()
+        else set()
+    )
 
-    # If documents were added, deleted, forced, or if Chroma is empty, re-sync!
-    if force_sync or current_files != indexed_files:
-        print("Document changes detected. Syncing vector store...")
+    if force_sync:
+        print("Full vector store re-sync requested...")
         vector_store.reset_collection()
-        docs = load_and_chunk_documents()
-        if docs:
-            vector_store.add_documents(docs)
+        indexed_files: set[str] = set()
+    else:
+        data = vector_store.get()
+        indexed_files = set(m["source"] for m in data["metadatas"]) if data["metadatas"] else set()
+
+    files_to_remove = indexed_files - current_files
+    files_to_add = sorted(current_files - indexed_files)
+
+    if files_to_remove or files_to_add:
+        print("Document changes detected. Incrementally syncing vector store...")
+
+    for filename in files_to_remove:
+        vector_store.delete(where={"source": filename})
+
+    splitter = _get_splitter()
+    for filename in files_to_add:
+        file_docs = chunk_file(DOCUMENTS_DIR / filename, splitter=splitter)
+        if file_docs:
+            _add_documents_rate_limited(vector_store, file_docs, filename)
 
     return vector_store
 
