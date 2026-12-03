@@ -95,17 +95,31 @@ What is implemented today is a solid **Baseline / Naive RAG (Level 1)** pipeline
 
 ## 4. Planned Future Work & Production Roadmap (Level 2 -> Level 3 RAG)
 
-1. **Level 2 (Advanced RAG) Upgrades**:
-   - **Metadata Filtering & Structural Chunking**: Extract page numbers and section headings (`{"source", "chapter", "page"}`), support content-hash (`sha256`) change detection, and allow scoped filtering in `search_files`.
-   - **Hybrid Search + Re-Ranking**: Add BM25 + Chroma dense retrieval fused via RRF, followed by a cross-encoder re-ranker over top-20 candidates.
-   - **Parent-Child / Sentence-Window Retrieval**: Embed granular child chunks while returning broader parent context to eliminate context fragmentation.
-2. **Level 3 (Agentic & Self-Reflective RAG — Roadmap Steps 3–4)**:
-   - **Query Planning & Decomposition**: Break multi-faceted research questions into targeted sub-queries executed across local RAG and external sources.
-   - **Corrective RAG (CRAG) & Output Guardrails**: Grade retrieved chunks for relevance before synthesis; if local RAG fails or lacks depth, automatically rewrite queries or fall back to Tavily/arXiv, and verify claim-level faithfulness + citation accuracy (e.g. Ragas / Guardrails AI patterns).
+### RAG Evolution Maturity Model (Industry Framing)
+- **Level 1 — Naive / Baseline RAG (Current Implementation)**: Ingest -> Fixed Chunking -> Embed -> Chroma Cosine Top-K (`score <= 0.85`) -> Synthesize. Strengthened with incremental sync and atomic rate-limited embedding.
+- **Level 2 — Advanced RAG (Immediate Next Upgrades)**: Pre-retrieval Query Transformation (rewriting, expansion, **HyDE** hypothetical document embeddings), Hybrid Retrieval (Dense + BM25 via RRF), Metadata Filtering, and Post-retrieval **Cross-Encoder Re-Ranking** + Context Compression / Small-to-Big Parent Retrieval.
+- **Level 3 — Agentic / Self-Reflective RAG (Roadmap Steps 3–4)**: **Query Planning / Decomposition**, **Self-RAG**, and **Corrective RAG (CRAG)** where the agent grades retrieved chunks for relevance, resolves conflicting evidence across sources, reformulates queries or falls back to Web/arXiv if insufficient, and verifies claim-level faithfulness before returning an answer.
+
+### Immediate RAG Upgrade Plan (`feat/hybrid-rag`)
+1. **Page + Source Metadata Filtering (`tools/files.py`)**:
+   - Store `page` numbers in PDF chunk metadata (`{"source": filename, "page": page_num}`) so citations point to exact pages.
+   - Add an optional `source` filter parameter to `search_files(topic, source=None)` (`where={"source": source}` in ChromaDB) to eliminate multi-PDF mixing.
+2. **Hybrid Search (Chroma Dense + BM25 via RRF)**:
+   - Pair dense semantic search with sparse BM25 lexical matching so exact terms (`"Chapter 2"`, `"Article 20"`, `"ViBe"`, `"HSV+GLCM"`, formulas, error codes) rank accurately alongside conceptual queries.
+3. **Agentic Document Outline & Page-Range Lookup**:
+   - Add an `inspect_document(filename, start_page, end_page)` tool alongside `search_files` so whole-chapter/broad summary queries can locate page ranges via TOC and read pages directly instead of relying on `top_k=3` vector snippets.
+
+### Longer-Term Production & Guardrail Upgrades
+1. **Context Fragmentation & Two-Stage Retrieval (Level 2)**:
+   - **Parent-Child ("Small-to-Big") & Sentence-Window Retrieval**: Embed granular 200–300 token child chunks (or individual sentences) for high-precision vector matching, then retrieve the surrounding 1,500-token parent section or 3–5 sentence window for LLM synthesis.
+   - **Two-Stage Cross-Encoder Re-Ranking**: Retrieve top 20 candidates fast and re-rank down to top 3–5 using Cohere Rerank or BGE-Reranker to avoid the "Lost in the Middle" effect.
+2. **4-Layer Defense-in-Depth Guardrails**:
+   - *Already Implemented*: Layer 2 (Prompt Guardrails in `agents/main_agent.py`) and Layer 3 (Architectural LangGraph short-circuit in `graphs/main_graph.py`).
+   - *Future Additions*: Layer 1 (**Pre-LLM Input Guardrails** — lightweight intent classifier / moderation gate before paying for agent LLM calls) and Layer 4 (**Post-LLM Output Guardrails** — automated faithfulness, hallucination, and citation verification using frameworks like Ragas, Guardrails AI, or NeMo Guardrails).
 3. **Production Ops, Evaluation & Ingestion Upgrades**:
-   - **Automated RAG Evaluation (RAG Triad)**: Measure Context Precision, Context Recall, Faithfulness, and Answer Relevance on a curated golden Q&A dataset before changing chunk sizes or thresholds.
-   - **Layout-Aware Parsing & Configurable Embeddings**: Integrate Markdown-preserving PDF table/OCR extraction and support optional local embeddings (`sentence-transformers` / ONNX) alongside `models/gemini-embedding-001`.
-   - **Background Ingestion Pipeline**: Move multi-page embedding off the synchronous Streamlit UI thread into a non-blocking background job with real-time progress.
+   - **Automated RAG Evaluation (RAG Triad)**: Measure Context Precision, Context Recall, Faithfulness, and Answer Relevance on a curated golden Q&A dataset before tuning chunk sizes or distance thresholds.
+   - **Layout-Aware Parsing & Configurable Embeddings**: Integrate Markdown-preserving PDF table/OCR extraction (Unstructured, Docling, LlamaParse, or MinerU) and support optional local embeddings (`sentence-transformers` / ONNX) alongside `models/gemini-embedding-001`.
+   - **Background Ingestion Pipeline**: Move multi-page embedding off the synchronous Streamlit UI thread into a non-blocking worker queue with SHA-256 content-hash deduplication and real-time progress.
 
 ## 5. Real Debugging Walkthrough (Great Interview Story)
 
