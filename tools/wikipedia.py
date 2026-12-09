@@ -4,6 +4,7 @@ from langchain_core.tools import tool
 
 # Coherent User-Agent header to comply with Wikimedia bot policy and avoid 429 blocks
 USER_AGENT = "PersonalResearchAgent/1.0"
+MAX_ARTICLE_CHARS = 8000
 
 @tool
 def search_wikipedia(topic: str) -> str:
@@ -123,6 +124,9 @@ def get_wikipedia_article(title: str) -> str:
 
     if not extract:
         return f"NO_RESULTS: No article content found for: {title}"
+
+    if len(extract) > MAX_ARTICLE_CHARS:
+        extract = extract[:MAX_ARTICLE_CHARS].rsplit("\n", 1)[0] + "\n\n[Truncated for brevity]"
 
     return (
         f"SOURCE:\n"

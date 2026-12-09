@@ -14,14 +14,18 @@ def should_continue(state: AgentState):
     return END
 
 # Routing after tool execution:
-# If the research tool failed to find evidence in the selected source, terminate immediately at END
-# to prevent the main agent LLM from hallucinating an answer from its internal memory.
-# Otherwise, route back to "agent" for synthesis.
+# The research tool already returns a fully synthesized answer (or RESEARCH_FAILED:),
+# so return directly to END without paying for a second main-agent pass-through LLM call.
+# Other tools (e.g., calculator) return to "agent" to compose the final reply.
 def should_continue_after_tools(state: AgentState):
-    last_message = state["messages"][-1]
-    
-    if last_message.type == "tool" and isinstance(last_message.content, str):
-        if last_message.content.startswith("RESEARCH_FAILED:"):                                                                                                                                     
+    messages = state["messages"]
+    last_message = messages[-1]
+
+    if last_message.type == "tool" and getattr(last_message, "name", None) == "research":
+        # Only short-circuit if research was the sole tool call in this turn
+        if len(messages) >= 2 and getattr(messages[-2], "tool_calls", None) and len(messages[-2].tool_calls) == 1:
+            return END
+        if isinstance(last_message.content, str) and last_message.content.startswith("RESEARCH_FAILED:"):
             return END
 
     return "agent"

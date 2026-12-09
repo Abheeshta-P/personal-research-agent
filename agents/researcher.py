@@ -8,7 +8,6 @@ from states.state import ResearchState
 def researcher(state: ResearchState):
     source = state["source"]
     searches = state.get("searches_done", [])
-    sources_used = state.get("sources_used", [])
 
     # Dynamically retrieve and bind tools corresponding to the user-selected source
     research_tools = get_research_tools(source)
@@ -18,47 +17,27 @@ def researcher(state: ResearchState):
     if state.get("evidence_found", False):
         print("Synthesizing research findings...")
 
-    messages = [
-        SystemMessage(content=f"""
-        You are a research agent.
+    # Keep static instructions first for prompt caching; avoid duplicating raw tool outputs from state["messages"]
+    system_prompt = f"""You are a research agent. Selected source: {source}.
+Only use the tools available to you for that source.
 
-        The user selected this research source:
-        {source}
+RULES:
+- Base your answer ONLY on evidence returned in tool results.
+- If tools find no relevant evidence, or results are unrelated, DO NOT answer from memory; return exactly:
+  "Could not find relevant information in the selected source: {source}"
+- Always research before answering. Do not repeat or rephrase previous searches.
+- If a tool says the query was already searched, use the existing evidence.
+- Stop as soon as you have sufficient reliable evidence.
+- Cite ONLY URLs, filenames, or source details explicitly present in tool results. Never invent sources.
 
-        Only use the tools available to you for that source.
+OUTPUT FORMAT:
+1. A concise, well-structured answer based ONLY on retrieved evidence.
+2. A Sources section listing ONLY sources found in the tool results."""
 
-        IMPORTANT:
-        - You MUST base your answer ONLY on evidence returned by the selected source tools.
-        - If the selected source tools cannot find relevant information, or if retrieved results are unrelated to the user's question, DO NOT answer from your own knowledge.
-        - Instead return exactly:
-          "Could not find relevant information in the selected source: {source}"
-        - Never invent or fill gaps using your own knowledge.
-        - Never use another source.
-        - Always research before answering.
-        - Never answer without explicitly citing sources from the tool results.
-
-        Previous searches:
-        {searches}
-
-        Sources already used:
-        {sources_used}
-
-        Rules:
-            - Do not repeat a previous search.
-            - Do not rephrase a previous search just to search the same information again.
-            - If a tool says the query was already searched, use the existing evidence.
-            - Continue researching only when a genuinely new search can add evidence.
-            - Stop when you have sufficient reliable evidence.
-            - When writing the Sources section, use ONLY URLs, filenames, or source information explicitly present in the tool results stored in Sources already used.
-            - Do not invent sources.
-            - Do not add sources from your own knowledge.
-
-        At the end, ALWAYS provide:
-            1. A concise synthesized answer based ONLY on retrieved evidence.
-            2. A Sources section containing ONLY sources found in the tool results.
-        """),
-        *state["messages"]
-    ]
+    messages = [SystemMessage(content=system_prompt)]
+    if searches:
+        messages.append(SystemMessage(content=f"Already searched (do not repeat): {searches}"))
+    messages.extend(state["messages"])
 
     response = research_model.invoke(messages)
 
