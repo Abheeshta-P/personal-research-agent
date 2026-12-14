@@ -11,10 +11,9 @@ class AgentState(TypedDict):
     messages: Annotated[list[AnyMessage], add_messages]
 
 # Make the research request itself a tool/route that Gemini can choose
-# Research subgraph state: tracks messages, queries, used sources, and evidence discovery
+# Research subgraph state: tracks messages, queries, and evidence discovery
 class ResearchState(TypedDict): 
     messages: Annotated[list[AnyMessage], add_messages]
     searches_done: list[str]
-    sources_used: list[str]
     source: str
     evidence_found: bool

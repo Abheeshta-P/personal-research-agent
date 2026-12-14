@@ -48,7 +48,6 @@ def research(topic: str) -> str:
             HumanMessage(content=f"Research {topic}")
         ], 
         "searches_done": [],
-        "sources_used": [],
         "source": chosen_source,
         "evidence_found": False,
     })

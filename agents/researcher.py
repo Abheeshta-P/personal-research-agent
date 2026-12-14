@@ -45,11 +45,10 @@ OUTPUT FORMAT:
         "messages": [response]
     }
 
-# Tracks search history, source results, and detects whether valid evidence was found across steps
+# Tracks search history and detects whether valid evidence was found across steps
 def update_searches(state: ResearchState):
 
     searches = state.get("searches_done", []).copy()
-    sources = state.get("sources_used", []).copy()
 
     # Preserve any evidence found in earlier turns
     evidence_found = state.get("evidence_found", False)
@@ -61,8 +60,6 @@ def update_searches(state: ResearchState):
             # If tool returns content that does not start with NO_RESULTS, evidence was found
             if content and not content.startswith("NO_RESULTS:"):
                 evidence_found = True
-                if content not in sources:
-                    sources.append(content)
         elif message.type == "ai":
             break
 
@@ -79,6 +76,5 @@ def update_searches(state: ResearchState):
 
     return {
         "searches_done": searches,
-        "sources_used": sources,
         "evidence_found": evidence_found,
     }
